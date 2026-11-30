@@ -184,6 +184,27 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
         self.len.store(cache.len(), Ordering::Relaxed);
     }
 
+    /// Removes `slot` from the cache if it is still the entry for `k`.
+    ///
+    /// Used when the caller that reserved a pending slot went away (its future was dropped or its
+    /// fetch panicked) without ever completing the slot.
+    async fn remove_abandoned_slot_async(&self, k: &K, slot: &CacheSlot<V, E>) {
+        let mut cache_guard = self.cache.lock().await;
+        if safely_remove_cache_slot(&mut cache_guard, k, slot) {
+            warn!("discarded cache slot abandoned by a cancelled fetch");
+        }
+        self.len.store(cache_guard.len(), Ordering::Relaxed);
+    }
+
+    /// Blocking version of [`Self::remove_abandoned_slot_async`].
+    fn remove_abandoned_slot_blocking(&self, k: &K, slot: &CacheSlot<V, E>) {
+        let mut cache_guard = self.cache.blocking_lock();
+        if safely_remove_cache_slot(&mut cache_guard, k, slot) {
+            warn!("discarded cache slot abandoned by a cancelled fetch");
+        }
+        self.len.store(cache_guard.len(), Ordering::Relaxed);
+    }
+
     /// Returns a clone of an entry from the cache, or invokes some function whose future loads the
     /// value from the underlying database.
     ///
@@ -194,7 +215,7 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
         F: Future<Output = Result<V, E>>,
     {
         // See below comment about control flow.
-        let (slot, complete_tx) = {
+        let (slot, complete_tx) = loop {
             let mut cache_guard = self.cache.lock().await;
             trace!("acquired cache lock");
             if let Some(entry_guard) = cache_guard.get(k).cloned() {
@@ -215,7 +236,12 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
                 trace!("waiting for database fetch to complete");
                 match receiver.recv().await {
                     Ok(result) => return result,
-                    Err(_e) => return Err(OpsError::WorkerFailedStrangely.into()),
+                    Err(_e) => {
+                        // The fetching caller was dropped before it finished, so the
+                        // slot would stay pending forever. Discard it and retry.
+                        self.remove_abandoned_slot_async(k, &entry_guard).await;
+                        continue;
+                    }
                 }
             }
 
@@ -225,7 +251,7 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
             cache_guard.push(k.clone(), slot.clone());
             self.len.store(cache_guard.len(), Ordering::Relaxed);
 
-            (slot, complete_tx)
+            break (slot, complete_tx);
         };
 
         // Make the fetch.
@@ -273,7 +299,7 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
         // ensure the lock on the whole cache is as short-lived as possible while we check to see if
         // the entry we're looking for is there.  If it's not, then we want to insert a reservation
         // that we hold a lock to and then release the cache-level lock.
-        let (slot, complete_tx) = {
+        let (slot, complete_tx) = loop {
             let mut cache_guard = self.cache.blocking_lock();
             if let Some(entry_guard) = cache_guard.get(k).cloned() {
                 drop(cache_guard);
@@ -293,7 +319,12 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
                 trace!("waiting for database fetch to complete");
                 match receiver.blocking_recv() {
                     Ok(result) => return result,
-                    Err(_e) => return Err(OpsError::WorkerFailedStrangely.into()),
+                    Err(_e) => {
+                        // The fetching caller panicked before it finished, so the slot
+                        // would stay pending forever. Discard it and retry.
+                        self.remove_abandoned_slot_blocking(k, &entry_guard);
+                        continue;
+                    }
                 }
             }
 
@@ -303,7 +334,7 @@ impl<K: Clone + Eq + Hash, V: Clone, E: From<OpsError> + error::Error + Clone> C
             cache_guard.push(k.clone(), slot.clone());
             self.len.store(cache_guard.len(), Ordering::Relaxed);
 
-            (slot, complete_tx)
+            break (slot, complete_tx);
         };
 
         // Load the entry and insert it into the slot we've already reserved.
@@ -363,6 +394,7 @@ fn safely_remove_cache_slot<K: Eq + Hash, V, E>(
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -701,6 +733,44 @@ mod tests {
             matches!(error2, DbError::NonExistentEntry),
             "Task 2 should also get DbError::NonExistentEntry, got: {error1:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_fetch_does_not_poison_key() {
+        let cache = CacheTable::<u64, u64>::new(3.try_into().unwrap());
+
+        // The caller's future is dropped while its fetch is in flight, as happens
+        // when an RPC client disconnects or a `select!`/`timeout` branch loses.
+        let cancelled = timeout(
+            Duration::from_millis(10),
+            cache.get_or_fetch(&42, pending::<Result<u64, DbError>>),
+        )
+        .await;
+        assert!(cancelled.is_err(), "fetch should have been cancelled");
+
+        // A later caller must be able to load the key instead of inheriting the
+        // abandoned reservation.
+        let res = cache.get_or_fetch(&42, || async { Ok(7) }).await;
+        assert_eq!(res.unwrap(), 7);
+        let res = cache
+            .get_or_fetch(&42, || async { Err(DbError::Busy) })
+            .await;
+        assert_eq!(res.unwrap(), 7);
+    }
+
+    #[test]
+    fn test_panicked_fetch_does_not_poison_key_blocking() {
+        let cache = Arc::new(CacheTable::<u64, u64>::new(3.try_into().unwrap()));
+
+        let cache1 = cache.clone();
+        let panicked = thread::spawn(move || {
+            cache1.get_or_fetch_blocking(&42, || panic!("test: fetch panics"))
+        })
+        .join();
+        assert!(panicked.is_err(), "fetch should have panicked");
+
+        let res = cache.get_or_fetch_blocking(&42, || Ok(7));
+        assert_eq!(res.unwrap(), 7);
     }
 
     #[test]
